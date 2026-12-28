@@ -1,0 +1,117 @@
+name: "Docker build with golang-cache"
+description: >-
+  Builds (and optionally pushes) a Docker image with BuildKit configured to
+  reach a golang-cache GOCACHEPROG proxy sidecar over the host network, so a
+  Dockerfile's Go-compile stage gets a real GOCACHEPROG cache hit during
+  buildx builds. Assumes it runs on a golang-runner-based self-hosted runner
+  (https://github.com/TaliaMarine/golang-runner), which bakes in
+  /usr/local/bin/golang-cache and the GCACHE_S3_* credentials needed to run
+  `golang-cache proxy`.
+
+inputs:
+  context:
+    description: "Build context"
+    default: "."
+  file:
+    description: "Dockerfile path"
+    default: "Dockerfile"
+  push:
+    description: "Push the built image"
+    required: true
+  tags:
+    description: "Image tags (newline-separated, same format as docker/build-push-action)"
+    required: true
+  build-args:
+    description: "Build args (newline-separated KEY=VALUE, same format as docker/build-push-action)"
+    default: ""
+  provenance:
+    description: "Attach build provenance"
+    default: "false"
+  allow:
+    description: "Extra BuildKit entitlements to allow, passed to docker/build-push-action"
+    default: "network.host"
+  buildx-driver-opts:
+    description: >-
+      driver-opts for docker/setup-buildx-action. Must include network=host
+      (the default) so BuildKit's own container joins the runner pod's
+      network namespace -- `allow: network.host` on the build alone is not
+      enough, see README.
+    default: "network=host"
+  buildx-config-inline:
+    description: "Optional buildkitd-config-inline for docker/setup-buildx-action (e.g. an insecure in-cluster registry)"
+    default: ""
+  cache-from:
+    description: "Passed through to docker/build-push-action cache-from"
+    default: ""
+  cache-to:
+    description: "Passed through to docker/build-push-action cache-to"
+    default: ""
+
+outputs:
+  imageid:
+    description: "Image ID, from docker/build-push-action"
+    value: ${{ steps.build.outputs.imageid }}
+  digest:
+    description: "Image digest, from docker/build-push-action"
+    value: ${{ steps.build.outputs.digest }}
+  metadata:
+    description: "Build result metadata (JSON), from docker/build-push-action"
+    value: ${{ steps.build.outputs.metadata }}
+
+runs:
+  using: "composite"
+  steps:
+    # driver-opts network=host (not just `allow: network.host` on the build
+    # below) is what makes BuildKit's own container join the runner pod's
+    # network namespace -- a default buildx builder is isolated on its own
+    # bridge network and can't reach 127.0.0.1:8080 otherwise. Verified by
+    # real local testing against a sibling-container setup before this
+    # action was written.
+    - name: Set up Docker BuildX
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      with:
+        driver-opts: ${{ inputs.buildx-driver-opts }}
+        buildkitd-config-inline: ${{ inputs.buildx-config-inline }}
+
+    # golang-runner bakes in the golang-cache binary; running it here as a
+    # plain background process on the runner container shares the pod netns
+    # with the dind sidecar and, via driver-opts above, with BuildKit
+    # itself -- so the Dockerfile's build stage can reach it at
+    # GCACHE_PROXY_URL=http://127.0.0.1:8080 (client mode) without the build
+    # context ever holding S3 credentials directly.
+    - name: Start golang-cache proxy
+      shell: bash
+      run: |
+        set -euo pipefail
+        nohup /usr/local/bin/golang-cache proxy > /tmp/golang-cache-proxy.log 2>&1 &
+        echo $! > /tmp/golang-cache-proxy.pid
+        for i in $(seq 1 30); do
+          curl -fsS http://127.0.0.1:8080/healthz && exit 0
+          sleep 1
+        done
+        echo "golang-cache proxy did not become healthy in time" >&2
+        cat /tmp/golang-cache-proxy.log >&2
+        exit 1
+
+    - name: Build and Push Image
+      id: build
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        push: ${{ inputs.push }}
+        context: ${{ inputs.context }}
+        file: ${{ inputs.file }}
+        tags: ${{ inputs.tags }}
+        build-args: ${{ inputs.build-args }}
+        provenance: ${{ inputs.provenance }}
+        allow: ${{ inputs.allow }}
+        cache-from: ${{ inputs.cache-from }}
+        cache-to: ${{ inputs.cache-to }}
+
+    - name: Stop golang-cache proxy
+      if: always()
+      shell: bash
+      run: |
+        set -euo pipefail
+        [ -f /tmp/golang-cache-proxy.pid ] || exit 0
+        kill "$(cat /tmp/golang-cache-proxy.pid)" 2>/dev/null || true
+        cat /tmp/golang-cache-proxy.log || true
