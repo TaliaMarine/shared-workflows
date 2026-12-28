@@ -27,6 +27,9 @@ inputs:
   provenance:
     description: "Attach build provenance"
     default: "false"
+  no-cache:
+    description: "Disable BuildKit's own layer cache (passed through to docker/build-push-action); unrelated to the golang-cache GOCACHEPROG cache, which still applies"
+    default: "false"
   allow:
     description: "Extra BuildKit entitlements to allow, passed to docker/build-push-action"
     default: "network.host"
@@ -103,6 +106,7 @@ runs:
         tags: ${{ inputs.tags }}
         build-args: ${{ inputs.build-args }}
         provenance: ${{ inputs.provenance }}
+        no-cache: ${{ inputs.no-cache }}
         allow: ${{ inputs.allow }}
         cache-from: ${{ inputs.cache-from }}
         cache-to: ${{ inputs.cache-to }}
