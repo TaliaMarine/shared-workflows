@@ -49,6 +49,12 @@ inputs:
   cache-to:
     description: "Passed through to docker/build-push-action cache-to"
     default: ""
+  annotations:
+    description: >-
+      Extra OCI annotations (newline-separated KEY=VALUE), appended to the
+      org.opencontainers.image.source annotation this action always sets
+      from the calling repo's own URL.
+    default: ""
 
 outputs:
   imageid:
@@ -96,6 +102,21 @@ runs:
         cat /tmp/golang-cache-proxy.log >&2
         exit 1
 
+    # Every image this action builds gets org.opencontainers.image.source
+    # pointing at the calling repo, with no per-consumer wiring needed --
+    # github.server_url/github.repository resolve against whichever repo's
+    # workflow invoked this composite action, not shared-workflows' own.
+    - name: Compute annotations
+      id: annotations
+      shell: bash
+      run: |
+        {
+          echo "value<<EOF_ANNOTATIONS"
+          printf 'org.opencontainers.image.source=%s/%s\n' "${{ github.server_url }}" "${{ github.repository }}"
+          printf '%s\n' "${{ inputs.annotations }}"
+          echo "EOF_ANNOTATIONS"
+        } >> "$GITHUB_OUTPUT"
+
     - name: Build and Push Image
       id: build
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -110,6 +131,7 @@ runs:
         allow: ${{ inputs.allow }}
         cache-from: ${{ inputs.cache-from }}
         cache-to: ${{ inputs.cache-to }}
+        annotations: ${{ steps.annotations.outputs.value }}
 
     - name: Stop golang-cache proxy
       if: always()
